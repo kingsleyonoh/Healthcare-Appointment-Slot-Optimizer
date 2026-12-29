@@ -28,7 +28,6 @@ from src.api.schemas.config_schemas import (
     RoomCreate,
     RoomOut,
 )
-from src.config import get_settings
 from src.db.models import (
     AppointmentType,
     OverbookingRule,
@@ -42,9 +41,8 @@ from src.lib.pagination import PaginationParams, get_pagination
 
 logger = logging.getLogger(__name__)
 
-settings = get_settings()
 router = APIRouter(prefix="/api", tags=["configuration"])
-_auth = create_api_key_dependency(settings.api_keys_list)
+_auth = create_api_key_dependency()
 
 
 # ---------------------------------------------------------------------------
@@ -278,7 +276,15 @@ async def create_overbooking_rule(
 ) -> OverbookingRuleOut:
     rule = OverbookingRule(**body.model_dump())
     session.add(rule)
-    await session.flush()
+    try:
+        await session.flush()
+    except IntegrityError:
+        await session.rollback()
+        raise AppError(
+            code="NOT_FOUND",
+            message="Referenced provider or appointment type not found",
+            status_code=404,
+        )
     await session.refresh(rule)
     return OverbookingRuleOut.model_validate(rule)
 

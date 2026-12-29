@@ -1,7 +1,7 @@
 """Shared pagination utility for offset-based pagination.
 
 Provides PaginationParams for use as a FastAPI dependency and constants
-matching PRD §8b: default 25, max 100.
+matching PRD §8b: default 25, max 100, bounded page index.
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from fastapi import Query
 
 MAX_PAGE_SIZE: int = 100
 DEFAULT_PAGE_SIZE: int = 25
+MAX_PAGE: int = 10_000
 
 
 @dataclass
@@ -26,7 +27,7 @@ class PaginationParams:
     page_size: int = DEFAULT_PAGE_SIZE
 
     def __post_init__(self) -> None:
-        self.page = max(self.page, 1)
+        self.page = min(max(self.page, 1), MAX_PAGE)
         self.page_size = max(min(self.page_size, MAX_PAGE_SIZE), 1)
 
     @property
@@ -36,7 +37,7 @@ class PaginationParams:
 
 
 def get_pagination(
-    page: int = Query(1, ge=1),
+    page: int = Query(1, ge=1, le=MAX_PAGE),
     page_size: int = Query(DEFAULT_PAGE_SIZE, ge=1),
 ) -> PaginationParams:
     """FastAPI dependency that returns validated pagination params."""

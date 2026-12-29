@@ -84,15 +84,24 @@ def _clear_engine_cache():
 
 
 @pytest.fixture(autouse=True)
-async def _clean_db(database_url):
-    """Truncate all application tables before each test.
+async def _clean_db(request, database_url):
+    """Truncate all application tables before each DB-touching test.
 
     Prevents stale data from previous runs from polluting test isolation.
-    Uses TRUNCATE ... CASCADE for foreign-key safety.
+    Pure unit tests that do not request DB/app fixtures skip the truncate.
     """
-    from sqlalchemy import text
+    node_path = str(request.path).replace("\\", "/")
+    fixture_names = set(getattr(request, "fixturenames", ()))
+    uses_db = (
+        "/tests/integration/" in node_path
+        or bool(fixture_names & {"async_session", "async_engine", "app", "client"})
+    )
+    if not uses_db:
+        return
 
-    engine = create_async_engine(database_url, echo=False)
+    from sqlalchemy import pool, text
+
+    engine = create_async_engine(database_url, echo=False, poolclass=pool.NullPool)
     async with engine.begin() as conn:
         await conn.execute(
             text(

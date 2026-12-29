@@ -36,10 +36,15 @@ venv/
 .venv/
 env/
 
-# Environment Variables
-.env
-.env.local
-.env.*.local
+# Environment Variables & Secrets
+.env*
+!.env.example
+**/credentials.json
+**/*.key
+**/*.pem
+*.p12
+*.pfx
+secrets/
 
 # IDE
 .vscode/
