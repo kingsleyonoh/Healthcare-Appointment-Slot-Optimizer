@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from datetime import date, time, timedelta
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import event
+from sqlalchemy import event, select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from src.booking.backfill import find_backfill_candidates
 from src.db.models import (
@@ -188,10 +191,101 @@ class TestQueryCountRegressions:
             marked = await mark_no_shows(session=async_session)
 
         assert marked == 6
-        # 1 SELECT overdue + 1 bulk UPDATE (with RETURNING via synchronize_session='fetch')
+        # Single atomic bulk UPDATE ... RETURNING id (with synchronize_session='fetch')
         assert counter.count <= 2, f"Expected <=2 queries, got {counter.count}"
         for b in bookings:
             assert b.status == "no_show"
+
+    async def test_scheduled_no_show_marker_commits_before_hub_emit_and_guards_status(
+        self, async_engine,
+    ):
+        """Scheduled no-show marker commits DB before Hub calls and skips non-confirmed rows."""
+        from src.integrations.notification_hub import NotificationHubClient
+        from src.main import _run_no_show_marker
+
+        session_factory = async_sessionmaker(
+            bind=async_engine, class_=AsyncSession, expire_on_commit=False,
+        )
+
+        yesterday = date.today() - timedelta(days=1)
+        async with session_factory() as seed_session:
+            async with seed_session.begin():
+                provider = Provider(name="Dr. PostCommit", specialty="General", enabled=True)
+                appt_type = AppointmentType(
+                    name="PostCommitType",
+                    duration_minutes=30,
+                    required_room_type="consultation",
+                    required_equipment=[],
+                    enabled=True,
+                )
+                room1 = Room(name="PCRoom-1", room_type="consultation", equipment=[], enabled=True)
+                room2 = Room(name="PCRoom-2", room_type="consultation", equipment=[], enabled=True)
+                seed_session.add_all([provider, appt_type, room1, room2])
+                await seed_session.flush()
+
+                confirmed_b = Booking(
+                    request_id="pc-confirmed",
+                    patient_name="Confirmed Patient",
+                    provider_id=provider.id,
+                    room_id=room1.id,
+                    appointment_type_id=appt_type.id,
+                    date=yesterday,
+                    start_time=time(9, 0),
+                    end_time=time(9, 30),
+                    status="confirmed",
+                )
+                cancelled_b = Booking(
+                    request_id="pc-cancelled",
+                    patient_name="Cancelled Patient",
+                    provider_id=provider.id,
+                    room_id=room2.id,
+                    appointment_type_id=appt_type.id,
+                    date=yesterday,
+                    start_time=time(10, 0),
+                    end_time=time(10, 30),
+                    status="cancelled",
+                )
+                seed_session.add_all([confirmed_b, cancelled_b])
+                await seed_session.flush()
+                confirmed_id = confirmed_b.id
+                cancelled_id = cancelled_b.id
+
+        emitted_ids: list[str] = []
+        seen_committed_status: list[str] = []
+
+        async def _hub_emit(event_type: str, payload: dict) -> None:
+            emitted_ids.append(payload["booking_id"])
+            # Open a completely separate session to verify DB already committed!
+            async with session_factory() as verify_session:
+                row = (
+                    await verify_session.execute(
+                        select(Booking).where(Booking.id == confirmed_id)
+                    )
+                ).scalar_one()
+                seen_committed_status.append(row.status)
+            # Simulate a failing Hub call — must NOT roll back the committed DB row
+            raise RuntimeError("Hub temporarily unavailable")
+
+        hub = NotificationHubClient(url="https://hub.example.test", api_key="k", enabled=True)
+        hub.emit = AsyncMock(side_effect=_hub_emit)
+
+        loop = asyncio.get_running_loop()
+        with patch("src.main.get_session_factory", return_value=session_factory):
+            await asyncio.to_thread(_run_no_show_marker, hub, loop)
+
+        assert emitted_ids == [str(confirmed_id)]
+        assert seen_committed_status == ["no_show"]
+
+        # Verify persisted state after Hub failure: confirmed -> no_show, cancelled untouched
+        async with session_factory() as check_session:
+            c_row = (
+                await check_session.execute(select(Booking).where(Booking.id == confirmed_id))
+            ).scalar_one()
+            x_row = (
+                await check_session.execute(select(Booking).where(Booking.id == cancelled_id))
+            ).scalar_one()
+            assert c_row.status == "no_show"
+            assert x_row.status == "cancelled"
 
     async def test_calculate_stats_uses_combined_aggregate_query(
         self, async_engine, async_session,
@@ -299,6 +393,72 @@ class TestScheduleMultiProviderAndBounds:
             headers=HEADERS,
         )
         assert resp.status_code == 422
+
+    async def test_schedule_clamps_overbooked_utilization_to_one(self, client, async_engine):
+        """Overbooked days must clamp utilization at 1.0 rather than exceeding 100%."""
+        session_factory = async_sessionmaker(
+            bind=async_engine, class_=AsyncSession, expire_on_commit=False,
+        )
+        target = _next_weekday(0)
+        async with session_factory() as s:
+            async with s.begin():
+                prov = Provider(name="Dr. OverbookUtil", specialty="General", enabled=True)
+                appt = AppointmentType(
+                    name="ShortUtilType",
+                    duration_minutes=15,
+                    required_room_type="consultation",
+                    required_equipment=[],
+                    enabled=True,
+                )
+                r1 = Room(name="UtilRoom-1", room_type="consultation", equipment=[], enabled=True)
+                r2 = Room(name="UtilRoom-2", room_type="consultation", equipment=[], enabled=True)
+                s.add_all([prov, appt, r1, r2])
+                await s.flush()
+                # 15-minute window = 1 available slot
+                s.add(
+                    ProviderAvailability(
+                        provider_id=prov.id,
+                        day_of_week=0,
+                        start_time=time(9, 0),
+                        end_time=time(9, 15),
+                    )
+                )
+                # 2 bookings on that day -> 2 / 1 = 2.0 before clamping
+                s.add_all([
+                    Booking(
+                        request_id="util-ob-1",
+                        patient_name="P1",
+                        provider_id=prov.id,
+                        room_id=r1.id,
+                        appointment_type_id=appt.id,
+                        date=target,
+                        start_time=time(9, 0),
+                        end_time=time(9, 15),
+                        status="confirmed",
+                    ),
+                    Booking(
+                        request_id="util-ob-2",
+                        patient_name="P2",
+                        provider_id=prov.id,
+                        room_id=r2.id,
+                        appointment_type_id=appt.id,
+                        date=target,
+                        start_time=time(9, 5),
+                        end_time=time(9, 20),
+                        status="confirmed",
+                    ),
+                ])
+
+        resp = await client.get(
+            "/api/schedule",
+            params={"date_from": target.isoformat(), "date_to": target.isoformat()},
+            headers=HEADERS,
+        )
+        assert resp.status_code == 200
+        data = resp.json()
+        assert len(data["schedule"]) == 1
+        assert data["schedule"][0]["utilization"] == 1.0
+        assert data["summary"]["total_utilization"] == 1.0
 
 
 class TestApiInputBoundsAndGuards:

@@ -9,7 +9,9 @@ Lifespan handles APScheduler start/stop and database engine disposal.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import logging
+import threading
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -28,7 +30,7 @@ from src.api.slots import router as slots_router
 from src.api.stats import router as stats_router
 from src.db.session import get_engine, get_session_factory
 from src.integrations.notification_hub import NotificationHubClient
-from src.jobs.no_show_marker import mark_no_shows
+from src.jobs.no_show_marker import emit_no_show_events, mark_overdue_no_shows
 from src.jobs.stats_calculator import calculate_stats
 from src.lib.errors import register_error_handlers
 from src.lib.logger import configure_logging, sanitize_secrets
@@ -37,31 +39,100 @@ from src.lib.scheduler import create_scheduler
 logger = logging.getLogger(__name__)
 
 _JOB_TIMEOUT_SECONDS = 60.0
+_SHUTDOWN_CANCEL_TIMEOUT_SECONDS = 5.0
+_ACTIVE_JOB_FUTURES_LOCK = threading.Lock()
+_ACTIVE_JOB_FUTURES: set[concurrent.futures.Future] = set()
+
+
+def _discard_active_future(future: concurrent.futures.Future) -> None:
+    with _ACTIVE_JOB_FUTURES_LOCK:
+        _ACTIVE_JOB_FUTURES.discard(future)
+
+
+async def _cancel_active_job_futures(
+    timeout: float = _SHUTDOWN_CANCEL_TIMEOUT_SECONDS,
+) -> None:
+    """Cancel and briefly await any in-flight scheduled job futures before DB disposal."""
+    with _ACTIVE_JOB_FUTURES_LOCK:
+        pending = [f for f in _ACTIVE_JOB_FUTURES if not f.done()]
+
+    if not pending:
+        return
+
+    for fut in pending:
+        fut.cancel()
+
+    wrapped = [asyncio.wrap_future(fut) for fut in pending]
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*wrapped, return_exceptions=True),
+            timeout=timeout,
+        )
+    except asyncio.TimeoutError:
+        logger.warning(
+            "Timed out waiting %.1fs for %d scheduled job(s) to cancel during shutdown",
+            timeout,
+            sum(1 for f in pending if not f.done()),
+        )
 
 
 def _dispatch_coro(coro, loop: asyncio.AbstractEventLoop | None, job_name: str) -> None:
     """Safely run an async background job on the main event loop without pool mismatch."""
-    if loop is not None and not loop.is_closed() and loop.is_running():
-        future = asyncio.run_coroutine_threadsafe(coro, loop)
-        try:
-            future.result(timeout=_JOB_TIMEOUT_SECONDS)
-        except Exception as exc:
-            logger.error(
-                "Scheduled job '%s' failed (%s: %s)",
-                job_name,
-                type(exc).__name__,
-                sanitize_secrets(str(exc)),
-            )
-    else:
+    if loop is None:
         try:
             asyncio.run(coro)
         except Exception as exc:
+            coro.close()
             logger.error(
                 "Scheduled job '%s' failed (%s: %s)",
                 job_name,
                 type(exc).__name__,
                 sanitize_secrets(str(exc)),
             )
+        return
+
+    if loop.is_closed() or not loop.is_running():
+        coro.close()
+        logger.warning(
+            "Skipping scheduled job '%s': event loop is not running",
+            job_name,
+        )
+        return
+
+    try:
+        future = asyncio.run_coroutine_threadsafe(coro, loop)
+    except RuntimeError as exc:
+        coro.close()
+        logger.warning(
+            "Skipping scheduled job '%s': event loop unavailable (%s)",
+            job_name,
+            sanitize_secrets(str(exc)),
+        )
+        return
+
+    with _ACTIVE_JOB_FUTURES_LOCK:
+        _ACTIVE_JOB_FUTURES.add(future)
+    future.add_done_callback(_discard_active_future)
+
+    try:
+        future.result(timeout=_JOB_TIMEOUT_SECONDS)
+    except TimeoutError:
+        future.cancel()
+        logger.error(
+            "Scheduled job '%s' timed out after %.1fs and was cancelled",
+            job_name,
+            _JOB_TIMEOUT_SECONDS,
+        )
+    except concurrent.futures.CancelledError:
+        logger.info("Scheduled job '%s' was cancelled", job_name)
+    except Exception as exc:
+        future.cancel()
+        logger.error(
+            "Scheduled job '%s' failed (%s: %s)",
+            job_name,
+            type(exc).__name__,
+            sanitize_secrets(str(exc)),
+        )
 
 
 def _run_no_show_marker(
@@ -74,8 +145,11 @@ def _run_no_show_marker(
         session_factory = get_session_factory()
         async with session_factory() as session:
             async with session.begin():
-                count = await mark_no_shows(session=session, hub=hub)
-                logger.info("Scheduled no-show marker: marked %d", count)
+                updated_ids = await mark_overdue_no_shows(session)
+        # Emit Hub notifications strictly after DB commit so slow/failing HTTP
+        # calls never hold DB locks or roll back marked bookings.
+        await emit_no_show_events(hub, updated_ids)
+        logger.info("Scheduled no-show marker: marked %d", len(updated_ids))
 
     _dispatch_coro(_inner(), loop, "no_show_marker")
 
@@ -162,6 +236,8 @@ async def _lifespan(app: FastAPI):
     scheduler.shutdown(wait=False)
     logger.info("APScheduler stopped")
 
+    await _cancel_active_job_futures()
+
     engine = get_engine()
     await engine.dispose()
     logger.info("Database engine disposed")
@@ -194,10 +270,16 @@ def create_app() -> FastAPI:
         MaxBodySizeMiddleware,
         max_bytes=settings.MAX_REQUEST_BODY_BYTES,
     )
-    if settings.cors_origins_list:
+    raw_cors = [o.strip() for o in settings.CORS_ALLOWED_ORIGINS.split(",") if o.strip()]
+    if "*" in raw_cors:
+        logger.warning(
+            "Wildcard '*' in CORS_ALLOWED_ORIGINS is rejected; ignoring wildcard origin"
+        )
+    explicit_origins = [o for o in settings.cors_origins_list if o != "*"]
+    if explicit_origins:
         app.add_middleware(
             CORSMiddleware,
-            allow_origins=settings.cors_origins_list,
+            allow_origins=explicit_origins,
             allow_credentials=False,
             allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
             allow_headers=["X-API-Key", "Content-Type"],

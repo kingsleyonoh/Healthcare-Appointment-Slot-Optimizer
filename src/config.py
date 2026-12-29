@@ -69,10 +69,17 @@ class Settings(BaseSettings):
     @computed_field  # type: ignore[prop-decorator]
     @property
     def cors_origins_list(self) -> list[str]:
-        """Split comma-separated CORS_ALLOWED_ORIGINS into explicit origins."""
+        """Split comma-separated CORS_ALLOWED_ORIGINS into explicit origins.
+
+        Wildcard '*' entries are rejected (fail closed).
+        """
         if not self.CORS_ALLOWED_ORIGINS:
             return []
-        return [o.strip() for o in self.CORS_ALLOWED_ORIGINS.split(",") if o.strip()]
+        return [
+            o.strip()
+            for o in self.CORS_ALLOWED_ORIGINS.split(",")
+            if o.strip() and o.strip() != "*"
+        ]
 
 
 @lru_cache(maxsize=1)

@@ -17,7 +17,9 @@ import structlog
 _SENSITIVE_KEY_NAMES = frozenset(
     {
         "api_key",
+        "api_keys",
         "apikey",
+        "apikeys",
         "x-api-key",
         "x_api_key",
         "authorization",
@@ -31,11 +33,28 @@ _SENSITIVE_KEY_NAMES = frozenset(
     }
 )
 
-_URL_CREDS_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
-_BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[^\s,;\"']+")
-_KV_SECRET_RE = re.compile(
-    r"(?i)\b(x-api-key|api[_-]?key|password|passwd|secret|token|authorization)\s*([=:])\s*([^\s,;\"']+)"
+_URL_CREDS_RE = re.compile(
+    r"""([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]*):([^/\s?#"'<>]*)@"""
 )
+_BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[^\s,;\"']+")
+_SECRET_KEY_PATTERN = (
+    r"(?:x[-_]api[-_]key|api[_-]?keys?|password|passwd|secret|token|"
+    r"authorization|database[_-]?url|dsn)"
+)
+_KV_SECRET_RE = re.compile(
+    rf"""(?i)(?P<prefix>(?P<kq>["']?)\b{_SECRET_KEY_PATTERN}\b(?P=kq)\s*[=:]\s*)"""
+    r"""(?:"(?P<dqval>(?:\\.|[^"\\])*)"|'(?P<sqval>(?:\\.|[^'\\])*)'|"""
+    r"""(?P<uval>[^\s,;&"'}\])]+(?:,[^\s,;&"'}\])=:]+(?=$|[\s,;&"'}\])]))*))"""
+)
+
+
+def _redact_kv(match: re.Match[str]) -> str:
+    prefix = match.group("prefix")
+    if match.group("dqval") is not None:
+        return f'{prefix}"[REDACTED]"'
+    if match.group("sqval") is not None:
+        return f"{prefix}'[REDACTED]'"
+    return f"{prefix}[REDACTED]"
 
 
 def sanitize_secrets(text: str) -> str:
@@ -44,7 +63,7 @@ def sanitize_secrets(text: str) -> str:
         return text
     sanitized = _URL_CREDS_RE.sub(r"\1***:***@", text)
     sanitized = _BEARER_RE.sub(r"\1 [REDACTED]", sanitized)
-    sanitized = _KV_SECRET_RE.sub(r"\1\2[REDACTED]", sanitized)
+    sanitized = _KV_SECRET_RE.sub(_redact_kv, sanitized)
     return sanitized
 
 

@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
+import threading
+import time as _time
+from collections import deque
 from datetime import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -226,6 +230,126 @@ class TestMiddlewareSecurity:
         messages = asyncio.run(_run())
         assert messages[0]["status"] == 413
 
+    def test_max_body_size_real_fastapi_json_endpoint_full_stack(self):
+        """Spoofed small Content-Length, chunked overflow, and negative Content-Length."""
+        app = FastAPI()
+        register_error_handlers(app)
+        app.add_middleware(RateLimiterMiddleware, max_requests=100, window_seconds=60)
+        app.add_middleware(MaxBodySizeMiddleware, max_bytes=32)
+        app.add_middleware(SecurityHeadersMiddleware)
+
+        handler_called = False
+
+        @app.post("/api/echo")
+        async def echo(body: dict):
+            nonlocal handler_called
+            handler_called = True
+            return body
+
+        async def _send_raw_asgi(
+            headers: list[tuple[bytes, bytes]],
+            chunks: list[bytes],
+        ) -> tuple[int, dict, dict[bytes, bytes]]:
+            idx = 0
+
+            async def receive():
+                nonlocal idx
+                if idx < len(chunks):
+                    chunk = chunks[idx]
+                    idx += 1
+                    return {
+                        "type": "http.request",
+                        "body": chunk,
+                        "more_body": idx < len(chunks),
+                    }
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            sent: list[dict] = []
+
+            async def send(msg):
+                sent.append(msg)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "POST",
+                "scheme": "http",
+                "path": "/api/echo",
+                "raw_path": b"/api/echo",
+                "query_string": b"",
+                "headers": headers,
+                "client": ("127.0.0.1", 12345),
+            }
+            await app(scope, receive, send)
+            start = next(m for m in sent if m["type"] == "http.response.start")
+            body_bytes = b"".join(
+                m.get("body", b"") for m in sent if m["type"] == "http.response.body"
+            )
+            resp_headers = {k.lower(): v for k, v in start.get("headers", [])}
+            return start["status"], json.loads(body_bytes.decode("utf-8")), resp_headers
+
+        # (a) Spoofed small Content-Length: 5 with 58-byte JSON body -> 413 (never 400)
+        payload_58 = b'{"data":"' + (b"x" * 47) + b'"}'
+        assert len(payload_58) == 58
+        status_spoof, body_spoof, headers_spoof = asyncio.run(
+            _send_raw_asgi(
+                headers=[
+                    (b"content-type", b"application/json"),
+                    (b"content-length", b"5"),
+                ],
+                chunks=[payload_58],
+            )
+        )
+        assert status_spoof == 413
+        assert body_spoof["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert headers_spoof[b"x-content-type-options"] == b"nosniff"
+        assert handler_called is False
+
+        # (b) Multi-frame chunked JSON body > max_bytes (no Content-Length) -> 413
+        chunked_payload = b'{"data":"' + (b"y" * 47) + b'"}'
+        chunks = [chunked_payload[:15], chunked_payload[15:30], chunked_payload[30:]]
+        status_chunked, body_chunked, _ = asyncio.run(
+            _send_raw_asgi(
+                headers=[
+                    (b"content-type", b"application/json"),
+                    (b"transfer-encoding", b"chunked"),
+                ],
+                chunks=chunks,
+            )
+        )
+        assert status_chunked == 413
+        assert body_chunked["error"]["code"] == "PAYLOAD_TOO_LARGE"
+        assert handler_called is False
+
+        # (c) Negative Content-Length: -1 -> 400 VALIDATION_ERROR
+        status_neg, body_neg, _ = asyncio.run(
+            _send_raw_asgi(
+                headers=[
+                    (b"content-type", b"application/json"),
+                    (b"content-length", b"-1"),
+                ],
+                chunks=[b"{}"],
+            )
+        )
+        assert status_neg == 400
+        assert body_neg["error"]["code"] == "VALIDATION_ERROR"
+        assert handler_called is False
+
+        # (d) Valid small JSON body <= 32 bytes succeeds with 200
+        status_ok, body_ok, _ = asyncio.run(
+            _send_raw_asgi(
+                headers=[
+                    (b"content-type", b"application/json"),
+                    (b"content-length", b"11"),
+                ],
+                chunks=[b'{"ok":true}'],
+            )
+        )
+        assert status_ok == 200
+        assert body_ok == {"ok": True}
+        assert handler_called is True
+
     def test_security_headers_attached(self):
         app = FastAPI()
         app.add_middleware(SecurityHeadersMiddleware)
@@ -286,6 +410,33 @@ class TestMiddlewareSecurity:
         finally:
             get_settings.cache_clear()
 
+    def test_cors_rejects_wildcard_origin_fail_closed(self, monkeypatch):
+        from src.main import create_app
+
+        monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "*")
+        get_settings.cache_clear()
+        try:
+            assert get_settings().cors_origins_list == []
+            app_wc = create_app()
+            client = TestClient(app_wc)
+            resp = client.options(
+                "/api/health",
+                headers={
+                    "Origin": "https://evil.example",
+                    "Access-Control-Request-Method": "GET",
+                },
+            )
+            assert "access-control-allow-origin" not in resp.headers
+        finally:
+            get_settings.cache_clear()
+
+        monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://clinic.example.com, *")
+        get_settings.cache_clear()
+        try:
+            assert get_settings().cors_origins_list == ["https://clinic.example.com"]
+        finally:
+            get_settings.cache_clear()
+
     def test_rate_limiter_bounds_tracked_clients_and_exempts_health(self):
         app = FastAPI()
         limiter_ref: list[RateLimiterMiddleware] = []
@@ -310,12 +461,177 @@ class TestMiddlewareSecurity:
         for _ in range(5):
             assert client.get("/api/health").status_code == 200
 
-        # Simulate distinct client IPs exceeding max_clients
+        # Simulate distinct client IPs exceeding max_clients using real deques
         limiter = limiter_ref[0]
+        now = _time.monotonic()
         for idx in range(10):
-            limiter._requests[f"10.0.0.{idx}"] = limiter._requests.get(f"10.0.0.{idx}") or []
+            limiter._requests[f"10.0.0.{idx}"] = deque([now])
         limiter._prune_stale_clients(cutoff=0.0)
         assert len(limiter._requests) <= 3
+
+    def test_rate_limiter_uses_lru_eviction(self):
+        app = FastAPI()
+        limiter_ref: list[RateLimiterMiddleware] = []
+
+        class InspectableLimiter(RateLimiterMiddleware):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                limiter_ref.append(self)
+
+        app.add_middleware(InspectableLimiter, max_requests=5, window_seconds=60, max_clients=2)
+
+        @app.get("/ping")
+        async def ping():
+            return {"ok": True}
+
+        async def _hit(ip: str) -> int:
+            sent: list[dict] = []
+
+            async def receive():
+                return {"type": "http.request", "body": b"", "more_body": False}
+
+            async def send(msg):
+                sent.append(msg)
+
+            scope = {
+                "type": "http",
+                "asgi": {"version": "3.0"},
+                "http_version": "1.1",
+                "method": "GET",
+                "scheme": "http",
+                "path": "/ping",
+                "raw_path": b"/ping",
+                "query_string": b"",
+                "headers": [],
+                "client": (ip, 1234),
+            }
+            await app(scope, receive, send)
+            return next(m for m in sent if m["type"] == "http.response.start")["status"]
+
+        async def _scenario():
+            # Insert client A, then client B, then access client A (becomes MRU)
+            assert await _hit("10.0.0.1") == 200
+            assert await _hit("10.0.0.2") == 200
+            assert await _hit("10.0.0.1") == 200
+            # Inserting client C must evict LRU client B, keeping client A
+            assert await _hit("10.0.0.3") == 200
+
+        asyncio.run(_scenario())
+        limiter = limiter_ref[0]
+        assert "10.0.0.1" in limiter._requests
+        assert "10.0.0.3" in limiter._requests
+        assert "10.0.0.2" not in limiter._requests
+
+
+class TestSchedulerDispatchSafety:
+    """Verify APScheduler _dispatch_coro timeout cancellation and shutdown race safety."""
+
+    def test_dispatch_coro_cancels_timed_out_coroutine(self, monkeypatch):
+        from src import main as main_mod
+
+        monkeypatch.setattr(main_mod, "_JOB_TIMEOUT_SECONDS", 0.05)
+
+        loop = asyncio.new_event_loop()
+        loop_ready = threading.Event()
+
+        def _run_loop():
+            asyncio.set_event_loop(loop)
+            loop.call_soon(loop_ready.set)
+            loop.run_forever()
+
+        thread = threading.Thread(target=_run_loop, daemon=True)
+        thread.start()
+        loop_ready.wait(timeout=2.0)
+
+        cancelled = threading.Event()
+        completed_after_sleep = threading.Event()
+
+        async def _slow_job():
+            try:
+                await asyncio.sleep(5.0)
+                completed_after_sleep.set()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        try:
+            main_mod._dispatch_coro(_slow_job(), loop, "slow_test_job")
+            assert cancelled.wait(timeout=2.0), "Timed-out coroutine was not cancelled"
+            assert not completed_after_sleep.is_set()
+        finally:
+            loop.call_soon_threadsafe(loop.stop)
+            thread.join(timeout=2.0)
+            loop.close()
+
+    def test_dispatch_coro_skips_when_loop_closed_or_stopped_without_asyncio_run(self):
+        from src import main as main_mod
+
+        stopped_loop = asyncio.new_event_loop()
+        ran = False
+
+        async def _should_not_run():
+            nonlocal ran
+            ran = True
+
+        coro1 = _should_not_run()
+        with patch("src.main.asyncio.run") as mock_run:
+            main_mod._dispatch_coro(coro1, stopped_loop, "stopped_loop_job")
+            mock_run.assert_not_called()
+        assert ran is False
+        assert coro1.cr_frame is None  # coroutine was cleanly closed
+
+        stopped_loop.close()
+        coro2 = _should_not_run()
+        with patch("src.main.asyncio.run") as mock_run:
+            main_mod._dispatch_coro(coro2, stopped_loop, "closed_loop_job")
+            mock_run.assert_not_called()
+        assert ran is False
+        assert coro2.cr_frame is None
+
+    def test_dispatch_coro_runs_via_asyncio_run_only_when_loop_is_none(self):
+        from src import main as main_mod
+
+        ran = False
+
+        async def _standalone_job():
+            nonlocal ran
+            ran = True
+
+        main_mod._dispatch_coro(_standalone_job(), None, "standalone_job")
+        assert ran is True
+
+    async def test_lifespan_shutdown_cancels_active_job_before_engine_dispose(self):
+        from src import main as main_mod
+
+        events: list[str] = []
+        started = asyncio.Event()
+
+        async def _in_flight_job():
+            started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                events.append("job_cancelled")
+                raise
+
+        fake_engine = MagicMock()
+
+        async def _dispose():
+            events.append("engine_disposed")
+
+        fake_engine.dispose = _dispose
+
+        app = FastAPI()
+        with patch("src.main.get_engine", return_value=fake_engine):
+            async with main_mod._lifespan(app):
+                loop = asyncio.get_running_loop()
+                future = asyncio.run_coroutine_threadsafe(_in_flight_job(), loop)
+                with main_mod._ACTIVE_JOB_FUTURES_LOCK:
+                    main_mod._ACTIVE_JOB_FUTURES.add(future)
+                future.add_done_callback(main_mod._discard_active_future)
+                await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        assert events == ["job_cancelled", "engine_disposed"]
 
 
 class TestSanitizationAndBounds:
@@ -333,6 +649,49 @@ class TestSanitizationAndBounds:
         assert "my-live-key" not in cleaned
         assert "topsecret" not in cleaned
         assert "postgresql+asyncpg://***:***@db.internal:5432/prod" in cleaned
+
+    def test_sanitize_secrets_handles_json_single_quotes_urls_at_plural_and_query(self):
+        # Double-quoted JSON keys preserve valid JSON
+        json_a = sanitize_secrets('{"api_key": "super-secret-value"}')
+        assert "super-secret-value" not in json_a
+        assert json.loads(json_a) == {"api_key": "[REDACTED]"}
+
+        json_b = sanitize_secrets('{"X-API-Key":"abc"}')
+        assert "abc" not in json_b
+        assert json.loads(json_b) == {"X-API-Key": "[REDACTED]"}
+
+        # Single-quoted dict keys
+        py_dict = sanitize_secrets("{'X-API-Key': 'secretval'}")
+        assert "secretval" not in py_dict
+        assert py_dict == "{'X-API-Key': '[REDACTED]'}"
+
+        # Password-only URL (empty username)
+        pw_only = sanitize_secrets("postgresql://:onlypass@host/app")
+        assert "onlypass" not in pw_only
+        assert pw_only == "postgresql://***:***@host/app"
+
+        # Password containing '@' characters
+        at_pw = sanitize_secrets("postgresql://admin:p@ss@word@host/app")
+        assert "p@ss" not in at_pw
+        assert "word" not in at_pw
+        assert at_pw == "postgresql://***:***@host/app"
+
+        # Plural API_KEYS with comma-separated values
+        plural = sanitize_secrets("API_KEYS=k1,k2")
+        assert "k1" not in plural
+        assert "k2" not in plural
+        assert plural == "API_KEYS=[REDACTED]"
+
+        # Query-string parameter must not consume trailing &foo=bar
+        qs = sanitize_secrets("api_key=qsecret&foo=bar")
+        assert "qsecret" not in qs
+        assert qs == "api_key=[REDACTED]&foo=bar"
+
+        # database_url and dsn keys
+        db_kv = sanitize_secrets('{"database_url": "postgresql://u:p@host/db", "dsn": "pg://a:b@h/d"}')
+        assert "postgresql://" not in db_kv
+        assert "pg://" not in db_kv
+        assert json.loads(db_kv) == {"database_url": "[REDACTED]", "dsn": "[REDACTED]"}
 
     def test_settings_repr_hides_secrets(self, monkeypatch):
         monkeypatch.setenv("API_KEYS", "live-secret-key")

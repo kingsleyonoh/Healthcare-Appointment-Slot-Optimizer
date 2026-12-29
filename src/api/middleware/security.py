@@ -31,17 +31,13 @@ class MaxBodySizeMiddleware:
             if header_name.lower() == b"content-length":
                 try:
                     content_length = int(header_value.decode("ascii"))
-                except ValueError:
-                    response = JSONResponse(
-                        status_code=400,
-                        content={
-                            "error": {
-                                "code": "VALIDATION_ERROR",
-                                "message": "Invalid Content-Length header",
-                                "details": [],
-                            }
-                        },
-                    )
+                except (UnicodeDecodeError, ValueError):
+                    response = self._invalid_content_length_response()
+                    await response(scope, receive, send)
+                    return
+
+                if content_length < 0:
+                    response = self._invalid_content_length_response()
                     await response(scope, receive, send)
                     return
 
@@ -51,30 +47,55 @@ class MaxBodySizeMiddleware:
                     return
 
         received_bytes = 0
+        overflowed = False
         response_started = False
 
         async def _limited_receive() -> Message:
-            nonlocal received_bytes
+            nonlocal received_bytes, overflowed
+            if overflowed:
+                return {"type": "http.disconnect"}
             message = await receive()
             if message["type"] == "http.request":
                 body = message.get("body", b"")
                 received_bytes += len(body)
                 if received_bytes > self.max_bytes:
+                    overflowed = True
                     raise _PayloadTooLargeError()
             return message
 
-        async def _tracked_send(message: Message) -> None:
+        async def _guarded_send(message: Message) -> None:
             nonlocal response_started
+            if overflowed:
+                # Suppress any 400/500 response emitted after FastAPI catches
+                # _PayloadTooLargeError so the middleware returns 413 cleanly.
+                return
             if message["type"] == "http.response.start":
                 response_started = True
             await send(message)
 
         try:
-            await self.app(scope, _limited_receive, _tracked_send)
+            await self.app(scope, _limited_receive, _guarded_send)
         except _PayloadTooLargeError:
-            if not response_started:
-                response = self._too_large_response()
-                await response(scope, receive, send)
+            pass
+        except Exception:
+            if not overflowed:
+                raise
+
+        if overflowed and not response_started:
+            response = self._too_large_response()
+            await response(scope, receive, send)
+
+    def _invalid_content_length_response(self) -> JSONResponse:
+        return JSONResponse(
+            status_code=400,
+            content={
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "Invalid Content-Length header",
+                    "details": [],
+                }
+            },
+        )
 
     def _too_large_response(self) -> JSONResponse:
         return JSONResponse(

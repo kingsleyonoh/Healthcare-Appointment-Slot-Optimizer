@@ -9,7 +9,7 @@ multi-process / production.
 from __future__ import annotations
 
 import time as _time
-from collections import deque
+from collections import OrderedDict, deque
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
@@ -18,7 +18,7 @@ from starlette.types import ASGIApp
 
 
 class RateLimiterMiddleware(BaseHTTPMiddleware):
-    """Bounded in-memory sliding-window rate limiter."""
+    """Bounded in-memory sliding-window rate limiter with LRU client eviction."""
 
     def __init__(
         self,
@@ -33,7 +33,7 @@ class RateLimiterMiddleware(BaseHTTPMiddleware):
         self.window_seconds = window_seconds
         self.max_clients = max(max_clients, 1)
         self.exempt_paths = exempt_paths
-        self._requests: dict[str, deque[float]] = {}
+        self._requests: OrderedDict[str, deque[float]] = OrderedDict()
 
     def _client_ip(self, request: Request) -> str:
         """Extract the client IP from the request."""
@@ -42,7 +42,7 @@ class RateLimiterMiddleware(BaseHTTPMiddleware):
         return "unknown"
 
     def _prune_stale_clients(self, cutoff: float) -> None:
-        """Drop expired client buckets and enforce max_clients bound."""
+        """Drop expired client buckets and enforce max_clients bound via LRU."""
         stale = [
             ip for ip, timestamps in self._requests.items()
             if not timestamps or timestamps[-1] <= cutoff
@@ -51,8 +51,7 @@ class RateLimiterMiddleware(BaseHTTPMiddleware):
             del self._requests[ip]
 
         while len(self._requests) >= self.max_clients:
-            oldest_ip = next(iter(self._requests))
-            del self._requests[oldest_ip]
+            self._requests.popitem(last=False)
 
     async def dispatch(self, request: Request, call_next) -> Response:
         """Check rate limit before forwarding the request."""
@@ -70,6 +69,8 @@ class RateLimiterMiddleware(BaseHTTPMiddleware):
             if not bucket:
                 del self._requests[client]
                 bucket = None
+            else:
+                self._requests.move_to_end(client)
 
         if bucket is not None and len(bucket) >= self.max_requests:
             retry_after = int(self.window_seconds - (now - bucket[0]))

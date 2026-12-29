@@ -223,9 +223,8 @@ async def get_schedule(
 
             total_slots = _count_available_slots(windows, slot_minutes)
             utilization = (
-                len(day_bookings) / total_slots if total_slots > 0 else 0.0
+                min(1.0, len(day_bookings) / total_slots) if total_slots > 0 else 0.0
             )
-            utilization = min(utilization, 1.0)
 
             schedule.append(ProviderDaySchedule(
                 date=current,
