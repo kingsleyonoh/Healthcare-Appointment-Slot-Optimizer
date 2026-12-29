@@ -11,9 +11,9 @@ from pydantic import BaseModel, Field
 class BookingCreate(BaseModel):
     """Request body for POST /api/bookings."""
 
-    request_id: str = Field(..., min_length=1)
-    patient_name: str = Field(..., min_length=1)
-    patient_email: str | None = None
+    request_id: str = Field(..., min_length=1, max_length=128)
+    patient_name: str = Field(..., min_length=1, max_length=200)
+    patient_email: str | None = Field(default=None, max_length=254)
     provider_id: uuid.UUID
     room_id: uuid.UUID
     appointment_type_id: uuid.UUID
@@ -45,7 +45,7 @@ class BookingOut(BaseModel):
 class BookingCancelRequest(BaseModel):
     """Request body for PUT /api/bookings/:id/cancel."""
 
-    reason: str = Field(..., min_length=1)
+    reason: str = Field(..., min_length=1, max_length=500)
 
 
 class BackfillCandidateOut(BaseModel):

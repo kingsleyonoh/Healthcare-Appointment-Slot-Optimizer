@@ -6,7 +6,7 @@ times within a single day.  No date arithmetic is needed.
 
 from __future__ import annotations
 
-from datetime import time, timedelta
+from datetime import time
 
 
 def time_to_minutes(t: time) -> int:
@@ -57,33 +57,29 @@ def generate_slots(
     Args:
         start: Window open time.
         end: Window close time.
-        duration_minutes: Appointment length in minutes.
-        increment_minutes: Time between slot starts (default 15).
-        buffer_minutes: Required buffer after each appointment.
+        duration_minutes: Appointment length in minutes (must be > 0).
+        increment_minutes: Time between slot starts (must be > 0, default 15).
+        buffer_minutes: Required buffer after each appointment (must be >= 0).
 
     Returns:
         List of ``(start, end)`` time pairs.
     """
+    if duration_minutes <= 0:
+        raise ValueError("duration_minutes must be positive")
+    if increment_minutes <= 0:
+        raise ValueError("increment_minutes must be positive")
+    if buffer_minutes < 0:
+        raise ValueError("buffer_minutes must be non-negative")
+
     s = time_to_minutes(start)
     e = time_to_minutes(end)
     effective = duration_minutes + buffer_minutes
     slots: list[tuple[time, time]] = []
 
     cursor = s
-    while cursor + duration_minutes <= e:
-        # The slot itself must fit; buffer is advisory (shouldn't exceed window)
-        if cursor + effective <= e or cursor + duration_minutes <= e:
-            slot_end = cursor + duration_minutes
-            if slot_end <= e:
-                slots.append((_minutes_to_time(cursor), _minutes_to_time(slot_end)))
+    while cursor + effective <= e:
+        slot_end = cursor + duration_minutes
+        slots.append((_minutes_to_time(cursor), _minutes_to_time(slot_end)))
         cursor += increment_minutes
-
-    # Apply buffer constraint: remove slots where start + effective > end
-    if buffer_minutes:
-        slots = [
-            (ss, se)
-            for ss, se in slots
-            if time_to_minutes(ss) + effective <= e
-        ]
 
     return slots

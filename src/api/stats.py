@@ -13,15 +13,13 @@ from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.middleware.auth import create_api_key_dependency
-from src.config import get_settings
 from src.db.session import get_session
 from src.jobs.stats_calculator import calculate_stats
 
 logger = logging.getLogger(__name__)
 
-settings = get_settings()
 router = APIRouter(prefix="/api", tags=["stats"])
-_auth = create_api_key_dependency(settings.api_keys_list)
+_auth = create_api_key_dependency()
 
 
 class StatsResponse(BaseModel):

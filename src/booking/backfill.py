@@ -9,23 +9,26 @@ from __future__ import annotations
 
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.db.models import AppointmentType, Booking
 
 _SEARCH_WINDOW_DAYS = 7
+MAX_BACKFILL_CANDIDATES = 50
 
 
 async def find_backfill_candidates(
     *,
     session: AsyncSession,
     cancelled_booking: Booking,
+    limit: int = MAX_BACKFILL_CANDIDATES,
 ) -> list[dict]:
     """Find cancelled bookings that could backfill a freed slot.
 
     Searches for cancelled bookings with the same appointment type
-    within ±7 days of the cancelled booking's date.
+    within ±7 days of the cancelled booking's date (capped at *limit*
+    closest candidates).
 
     Returns a list of dicts sorted by time_proximity_score (descending):
         - candidate_booking_id (UUID)
@@ -35,6 +38,7 @@ async def find_backfill_candidates(
     """
     date_from = cancelled_booking.date - timedelta(days=_SEARCH_WINDOW_DAYS)
     date_to = cancelled_booking.date + timedelta(days=_SEARCH_WINDOW_DAYS)
+    capped_limit = max(1, min(limit, MAX_BACKFILL_CANDIDATES))
 
     rows = (
         await session.execute(
@@ -47,7 +51,12 @@ async def find_backfill_candidates(
                 Booking.date >= date_from,
                 Booking.date <= date_to,
             )
-            .order_by(Booking.date)
+            .order_by(
+                func.abs(Booking.date - cancelled_booking.date),
+                Booking.date,
+                Booking.start_time,
+            )
+            .limit(capped_limit)
         )
     ).all()
 

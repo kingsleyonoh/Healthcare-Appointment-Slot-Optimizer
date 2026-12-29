@@ -1,7 +1,8 @@
 """Async database session factory.
 
 Provides ``get_session()`` async generator for use as a FastAPI
-dependency, and ``get_engine()`` for creating the engine singleton.
+dependency, and ``get_engine()`` for creating the engine singleton with
+bounded pool settings and connection health checks.
 """
 
 from __future__ import annotations
@@ -18,11 +19,22 @@ from src.config import get_settings
 def get_engine():
     """Create and cache the async SQLAlchemy engine."""
     settings = get_settings()
+    connect_args: dict = {}
+    if settings.DATABASE_URL.startswith("postgresql+asyncpg://"):
+        connect_args = {
+            "timeout": settings.DB_POOL_TIMEOUT,
+            "command_timeout": settings.DB_COMMAND_TIMEOUT,
+        }
+
     return create_async_engine(
         settings.DATABASE_URL,
-        echo=(settings.ENV == "development"),
-        pool_size=5,
-        max_overflow=10,
+        echo=settings.DB_ECHO,
+        pool_size=settings.DB_POOL_SIZE,
+        max_overflow=settings.DB_MAX_OVERFLOW,
+        pool_timeout=settings.DB_POOL_TIMEOUT,
+        pool_recycle=settings.DB_POOL_RECYCLE,
+        pool_pre_ping=True,
+        connect_args=connect_args,
     )
 
 

@@ -13,11 +13,14 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
 
 from src.db.models import Booking, OverbookingRule, Provider
+from tests.conftest import get_test_database_url
 
 API_KEY = "dev-key-1"
 HEADERS = {"X-API-Key": API_KEY}
 
-_DB_URL = "postgresql+asyncpg://postgres:devpass@localhost:5434/scheduler"
+
+def _db_url() -> str:
+    return get_test_database_url()
 
 
 @pytest.fixture
@@ -98,7 +101,7 @@ async def _seed_via_api(client: AsyncClient) -> dict:
 
 async def _insert_booking(provider_id, room_id, appt_type_id, d, st, et):
     """Insert a booking directly into the DB."""
-    engine = create_async_engine(_DB_URL)
+    engine = create_async_engine(_db_url())
     async with engine.begin() as conn:
         session = AsyncSession(bind=conn)
         booking = Booking(
@@ -119,7 +122,7 @@ async def _insert_booking(provider_id, room_id, appt_type_id, d, st, et):
 
 async def _insert_overbooking_rule(provider_id, appt_type_id, max_overbook):
     """Insert an overbooking rule directly into the DB."""
-    engine = create_async_engine(_DB_URL)
+    engine = create_async_engine(_db_url())
     async with engine.begin() as conn:
         session = AsyncSession(bind=conn)
         rule = OverbookingRule(
@@ -137,7 +140,7 @@ async def _update_provider_max_daily(provider_id, max_daily):
     """Update provider's max_daily_appointments directly in DB."""
     from sqlalchemy import update
 
-    engine = create_async_engine(_DB_URL)
+    engine = create_async_engine(_db_url())
     async with engine.begin() as conn:
         await conn.execute(
             update(Provider)

@@ -13,9 +13,14 @@ docs/
 README.md
 LICENSE
 
-# Environment (injected at runtime)
-.env
-.env.*
+# Environment & Secrets (injected at runtime)
+.env*
+**/credentials.json
+**/*.key
+**/*.pem
+*.p12
+*.pfx
+secrets/
 
 # IDE & OS
 .vscode
@@ -35,6 +40,10 @@ build
 tmp
 coverage
 .pytest_cache
+.ruff_cache
+.mypy_cache
 .coverage
 htmlcov
+*.db
+*.sqlite*
 tests

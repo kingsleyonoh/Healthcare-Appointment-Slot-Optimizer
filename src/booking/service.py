@@ -6,7 +6,7 @@ Separates domain logic from API routes per PRD §9 architecture.
 from __future__ import annotations
 
 import logging
-from datetime import date, time, timedelta
+from datetime import date, time
 
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -27,6 +27,12 @@ logger = logging.getLogger(__name__)
 def _add_minutes(t: time, minutes: int) -> time:
     """Add *minutes* to a ``time`` object, returning a new ``time``."""
     total = t.hour * 60 + t.minute + minutes
+    if total >= 24 * 60 or total < 0:
+        raise AppError(
+            code="VALIDATION_ERROR",
+            message="Appointment end time exceeds the day boundary",
+            status_code=400,
+        )
     return time(total // 60, total % 60)
 
 
@@ -66,6 +72,12 @@ async def create_booking(
             message=f"Appointment type {appointment_type_id} not found",
             status_code=404,
         )
+    if not appt_type.enabled:
+        raise AppError(
+            code="VALIDATION_ERROR",
+            message=f"Appointment type {appt_type.name} is disabled",
+            status_code=400,
+        )
 
     end_time = _add_minutes(start_time, appt_type.duration_minutes)
 
@@ -91,6 +103,12 @@ async def create_booking(
             code="NOT_FOUND",
             message=f"Room {room_id} not found",
             status_code=404,
+        )
+    if not room.enabled:
+        raise AppError(
+            code="VALIDATION_ERROR",
+            message=f"Room {room.name} is disabled",
+            status_code=400,
         )
 
     # --- Check availability window ---
@@ -158,6 +176,14 @@ async def create_booking(
         await session.flush()
     except IntegrityError:
         await session.rollback()
+        # Handle concurrent duplicate request_id idempotently
+        existing_after_conflict = (
+            await session.execute(
+                select(Booking).where(Booking.request_id == request_id)
+            )
+        ).scalar_one_or_none()
+        if existing_after_conflict is not None:
+            return existing_after_conflict, False
         raise AppError(
             code="SLOT_UNAVAILABLE",
             message="The requested slot is no longer available",

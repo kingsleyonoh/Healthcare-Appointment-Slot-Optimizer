@@ -58,25 +58,23 @@ async def mark_no_shows(
         logger.info("No-show marker: 0 overdue bookings found")
         return 0
 
-    # Update status in bulk
+    # Update status in bulk and synchronize the in-session identity map
+    # in a single SQL statement (avoids N+1 per-row session.refresh calls).
     booking_ids = [b.id for b in overdue_bookings]
     await session.execute(
         update(Booking)
         .where(Booking.id.in_(booking_ids))
         .values(status="no_show")
+        .execution_options(synchronize_session="fetch")
     )
     await session.flush()
 
-    # Refresh to get updated status
-    for b in overdue_bookings:
-        await session.refresh(b)
-
     # Emit notification events
     if hub is not None:
-        for b in overdue_bookings:
+        for booking_id in booking_ids:
             await hub.emit(
                 "appointment.no_show",
-                {"booking_id": str(b.id)},
+                {"booking_id": str(booking_id)},
             )
 
     count = len(overdue_bookings)

@@ -12,7 +12,6 @@ from enum import Enum
 
 from pydantic import BaseModel, Field, model_validator
 
-
 # ---------------------------------------------------------------------------
 # Enums
 # ---------------------------------------------------------------------------
@@ -43,10 +42,10 @@ class PaginatedResponse(BaseModel):
 # ---------------------------------------------------------------------------
 
 class ProviderCreate(BaseModel):
-    name: str
-    specialty: str
-    max_daily_appointments: int = 20
-    buffer_minutes: int = 10
+    name: str = Field(..., min_length=1, max_length=200)
+    specialty: str = Field(..., min_length=1, max_length=200)
+    max_daily_appointments: int = Field(default=20, ge=1, le=200)
+    buffer_minutes: int = Field(default=10, ge=0, le=240)
     enabled: bool = True
 
 
@@ -68,9 +67,9 @@ class ProviderOut(BaseModel):
 # ---------------------------------------------------------------------------
 
 class RoomCreate(BaseModel):
-    name: str
+    name: str = Field(..., min_length=1, max_length=200)
     room_type: RoomType
-    equipment: list[str] = Field(default_factory=list)
+    equipment: list[str] = Field(default_factory=list, max_length=50)
     enabled: bool = True
 
 
@@ -90,11 +89,11 @@ class RoomOut(BaseModel):
 # ---------------------------------------------------------------------------
 
 class AppointmentTypeCreate(BaseModel):
-    name: str
-    duration_minutes: int
+    name: str = Field(..., min_length=1, max_length=200)
+    duration_minutes: int = Field(..., ge=5, le=480)
     required_room_type: RoomType
-    required_equipment: list[str] = Field(default_factory=list)
-    color_code: str | None = None
+    required_equipment: list[str] = Field(default_factory=list, max_length=50)
+    color_code: str | None = Field(default=None, max_length=32)
     enabled: bool = True
 
 
@@ -127,6 +126,8 @@ class AvailabilityCreate(BaseModel):
     def _end_after_start(self) -> "AvailabilityCreate":
         if self.end_time <= self.start_time:
             raise ValueError("end_time must be after start_time")
+        if self.valid_from and self.valid_until and self.valid_until < self.valid_from:
+            raise ValueError("valid_until must be on or after valid_from")
         return self
 
 
@@ -150,7 +151,7 @@ class AvailabilityOut(BaseModel):
 class OverbookingRuleCreate(BaseModel):
     provider_id: uuid.UUID | None = None
     appointment_type_id: uuid.UUID | None = None
-    max_overbook: int
+    max_overbook: int = Field(..., ge=0, le=50)
     enabled: bool = True
 
 

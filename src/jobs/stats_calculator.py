@@ -56,55 +56,56 @@ async def calculate_stats(*, session: AsyncSession) -> StatsSnapshot:
     settings = get_settings()
     slot_minutes = settings.SLOT_INCREMENT_MINUTES
 
-    # --- bookings_today: non-cancelled bookings ---
-    bookings_today = (
+    # --- Single conditional aggregate for today's bookings and no-shows ---
+    counts_row = (
         await session.execute(
-            select(func.count(Booking.id)).where(
-                Booking.date == today,
-                Booking.status != "cancelled",
-            )
+            select(
+                func.count(Booking.id)
+                .filter(Booking.status != "cancelled")
+                .label("bookings_today"),
+                func.count(Booking.id)
+                .filter(Booking.status == "no_show")
+                .label("no_shows"),
+            ).where(Booking.date == today)
         )
-    ).scalar_one()
-
-    # --- no_shows: no_show bookings ---
-    no_shows = (
-        await session.execute(
-            select(func.count(Booking.id)).where(
-                Booking.date == today,
-                Booking.status == "no_show",
-            )
-        )
-    ).scalar_one()
+    ).one()
+    bookings_today = int(counts_row.bookings_today or 0)
+    no_shows = int(counts_row.no_shows or 0)
 
     # --- utilization_today: slots_used / slots_available ---
-    providers = (
+    provider_ids = (
         await session.execute(
-            select(Provider).where(Provider.enabled.is_(True))
+            select(Provider.id).where(Provider.enabled.is_(True))
         )
     ).scalars().all()
 
-    if not providers:
+    if not provider_ids:
         return StatsSnapshot(
             utilization_today=0.0,
             bookings_today=bookings_today,
             no_shows=no_shows,
         )
 
-    provider_ids = [p.id for p in providers]
-
-    # Load availability for all providers
+    # Load only today's active availability rows for enabled providers
     avail_rows = (
         await session.execute(
             select(ProviderAvailability).where(
-                ProviderAvailability.provider_id.in_(provider_ids)
+                ProviderAvailability.provider_id.in_(provider_ids),
+                ProviderAvailability.day_of_week == today.weekday(),
+                ProviderAvailability.valid_from <= today,
+                ProviderAvailability.valid_until >= today,
             )
         )
     ).scalars().all()
 
+    avail_by_provider: dict = {}
+    for row in avail_rows:
+        avail_by_provider.setdefault(row.provider_id, []).append(row)
+
     # Count total available slots across all providers
     total_available = 0
-    for provider in providers:
-        p_avail = [a for a in avail_rows if a.provider_id == provider.id]
+    for provider_id in provider_ids:
+        p_avail = avail_by_provider.get(provider_id, [])
         windows = get_availability_windows(p_avail, today)
         total_available += _count_available_slots(windows, slot_minutes)
 
@@ -121,7 +122,7 @@ async def calculate_stats(*, session: AsyncSession) -> StatsSnapshot:
     logger.debug(
         "Stats calculated: utilization=%.4f, bookings=%d, no_shows=%d, "
         "total_slots=%d, providers=%d",
-        utilization, bookings_today, no_shows, total_available, len(providers),
+        utilization, bookings_today, no_shows, total_available, len(provider_ids),
     )
 
     return StatsSnapshot(

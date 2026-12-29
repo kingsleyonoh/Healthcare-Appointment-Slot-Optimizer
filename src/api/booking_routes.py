@@ -5,8 +5,9 @@ from __future__ import annotations
 import logging
 import uuid
 from datetime import date
+from typing import Literal
 
-from fastapi import APIRouter, Depends, Query, Response
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.api.middleware.auth import create_api_key_dependency
@@ -23,23 +24,36 @@ from src.booking.service import cancel_booking, create_booking, get_booking, lis
 from src.config import get_settings
 from src.db.session import get_session
 from src.integrations.notification_hub import NotificationHubClient
+from src.lib.errors import AppError
 from src.lib.pagination import PaginationParams, get_pagination
 
 logger = logging.getLogger(__name__)
 
-settings = get_settings()
 router = APIRouter(prefix="/api", tags=["bookings"])
-_auth = create_api_key_dependency(settings.api_keys_list)
-_hub = NotificationHubClient(
-    url=settings.NOTIFICATION_HUB_URL,
-    api_key=settings.NOTIFICATION_HUB_API_KEY,
-    enabled=settings.NOTIFICATION_HUB_ENABLED,
-)
+_auth = create_api_key_dependency()
+
+BookingStatusFilter = Literal["confirmed", "cancelled", "completed", "no_show"]
+
+
+def _get_notification_hub(request: Request) -> NotificationHubClient:
+    """Resolve the app-scoped NotificationHubClient or create a safe default."""
+    hub = getattr(request.app.state, "notification_hub", None)
+    if isinstance(hub, NotificationHubClient):
+        return hub
+    current_settings = get_settings()
+    return NotificationHubClient(
+        url=current_settings.NOTIFICATION_HUB_URL,
+        api_key=current_settings.NOTIFICATION_HUB_API_KEY,
+        enabled=current_settings.NOTIFICATION_HUB_ENABLED,
+        timeout=current_settings.NOTIFICATION_HUB_TIMEOUT_SECONDS,
+        connect_timeout=current_settings.NOTIFICATION_HUB_CONNECT_TIMEOUT_SECONDS,
+    )
 
 
 @router.post("/bookings", status_code=201)
 async def create_booking_endpoint(
     body: BookingCreate,
+    request: Request,
     response: Response,
     session: AsyncSession = Depends(get_session),
     _key: str = _auth,
@@ -61,7 +75,8 @@ async def create_booking_endpoint(
         response.status_code = 200
 
     if is_new:
-        await _hub.emit("appointment.booked", {"booking_id": str(booking.id)})
+        hub = _get_notification_hub(request)
+        await hub.emit("appointment.booked", {"booking_id": str(booking.id)})
 
     return BookingOut.model_validate(booking)
 
@@ -71,12 +86,19 @@ async def list_bookings_endpoint(
     date_from: date | None = Query(None),
     date_to: date | None = Query(None),
     provider_id: uuid.UUID | None = Query(None),
-    status: str | None = Query(None),
+    status: BookingStatusFilter | None = Query(None),
     pagination: PaginationParams = Depends(get_pagination),
     session: AsyncSession = Depends(get_session),
     _key: str = _auth,
 ) -> PaginatedResponse:
     """List bookings with optional filters and pagination."""
+    if date_from is not None and date_to is not None and date_to < date_from:
+        raise AppError(
+            code="VALIDATION_ERROR",
+            message="date_to must be on or after date_from",
+            status_code=400,
+        )
+
     rows, total = await list_bookings(
         session=session,
         pagination=pagination,
@@ -108,6 +130,7 @@ async def get_booking_endpoint(
 async def cancel_booking_endpoint(
     booking_id: uuid.UUID,
     body: BookingCancelRequest,
+    request: Request,
     session: AsyncSession = Depends(get_session),
     _key: str = _auth,
 ) -> BookingCancelOut:
@@ -115,7 +138,8 @@ async def cancel_booking_endpoint(
     booking = await cancel_booking(
         session=session, booking_id=booking_id, reason=body.reason
     )
-    await _hub.emit("appointment.cancelled", {"booking_id": str(booking.id)})
+    hub = _get_notification_hub(request)
+    await hub.emit("appointment.cancelled", {"booking_id": str(booking.id)})
     candidates = await find_backfill_candidates(
         session=session, cancelled_booking=booking,
     )
